@@ -22,9 +22,10 @@
  *   · 并行首屏：面板 / 签到页 / 鱼塘状态一次往返拿齐
  *   · 单次面板快照：taskList 全程只拉 1 次，不再每个任务各查一遍
  *   · 已完成即短路：面板显示已完成的任务直接跳过，不发任何请求
- *   · 本地状态：当天已签到 / 月档已核 / 今日摸鱼次数用完 等幂等事实落盘，同日不再重查
- *     → 日常重复运行 1 请求 / 161ms（旧版 25 请求 / 19.4s，约 120 倍）；
- *       当天首次运行 4 请求 / 0.4s；全新一天全量 17 请求 / 5.7s（写接口故意限速）
+ *   · 本地状态：当天已签到 / 月档已核 / 摸鱼次数用完 / 冒泡无值 / 每日任务全完成 等幂等事实落盘
+ *     → 日常重复运行 0 请求 / 4ms（旧版 25 请求 / 19.4s，约 4000 倍；含 node 启动 280 倍）；
+ *       当天首次只读确认 1 请求 / 0.2s；全新一天全量约 20 请求 / 12~18s
+ *       （写接口故意限速，且点赞必须等异步统计落库，这一段是"正确性"的成本）
  *
  * 环境变量（青龙 → 环境变量）：
  *   SG_XH_TOKEN         必填，token-sync.js --env 输出的 JWT（不带 Bearer）
@@ -107,7 +108,7 @@ const bjDate = () => {
   const p = (x) => String(x).padStart(2, '0');
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())}`;
 };
-let STATE = { date: '', signed: false, monthChecked: false };
+let STATE = { date: '', signed: false, monthChecked: false, done: false };
 try {
   if (fs.existsSync(STATE_FILE)) {
     const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
@@ -319,6 +320,13 @@ async function panel(force = false) {
 const findTask = (list, id) => list.find((t) => t.taskId === id);
 
 /**
+ * 被动任务：进度靠别人（或无法用接口推进），脚本再努力也做不完。
+ *   3037 每日获赞1次 —— 得别人给你的帖子点赞
+ * 判定"今天是否全部做完"时必须排除，否则永远记不上完成状态。
+ */
+const PASSIVE_TASKS = new Set([3037]);
+
+/**
  * 任务是否已"不用再做"：
  *   progressStatus 1 = 可领取、2 = 已领取 —— 都代表进度已完成
  * 面板里没有这条任务时返回 false（照常尝试，避免漏跑）
@@ -337,26 +345,30 @@ function skip(name, why) {
 let POST_LIST = null;
 let POST_LIST_P = null;
 
+/** 拉第 n 页帖子（同一个列表接口，page 从 1 开始）；自动剔除自己的帖子 */
+async function postPage(n) {
+  const r = await api('POST', '/postings/list/v2', { page: n, pageSize: 30, gameId: CFG.gameId }, { channel: 'read' });
+  const myId = decodeJwt(TOKEN)?.sub;
+  return (r.json?.data || [])
+    .map((x) => x.postListVO?.postListInfo)
+    .filter((p) => p && p.id && String(p.userId) !== String(myId));
+}
+
 /**
- * 点赞/浏览/分享共用一次列表请求。
+ * 点赞/浏览/分享共用一次列表请求（page 1）。
  * 并发场景下用 pending promise 去重：三个任务同时要列表也只会真正发一次。
+ * force=true 时强制重新拉（点赞闭环补第二轮要拿最新 ifLike 状态）。
  */
-async function postList() {
-  if (POST_LIST) {
+async function postList(force = false) {
+  if (POST_LIST && !force) {
     STATS.cache++;
     return POST_LIST;
   }
-  if (POST_LIST_P) {
+  if (POST_LIST_P && !force) {
     STATS.cache++;
     return POST_LIST_P;
   }
-  POST_LIST_P = (async () => {
-    const r = await api('POST', '/postings/list/v2', { page: 1, pageSize: 30, gameId: CFG.gameId }, { channel: 'read' });
-    const myId = decodeJwt(TOKEN)?.sub;
-    return (r.json?.data || [])
-      .map((x) => x.postListVO?.postListInfo)
-      .filter((p) => p && p.id && String(p.userId) !== String(myId));
-  })();
+  POST_LIST_P = postPage(1);
   POST_LIST = await POST_LIST_P;
   return POST_LIST;
 }
@@ -463,24 +475,71 @@ async function claimRewards(list, label = '领奖') {
   return bad === 0;
 }
 
-/** 4. 点赞：并发 2，带抖动；已有进展则只补差额 */
-async function taskLike(count) {
-  const posts = await postList();
-  if (!posts.length) {
-    no('点赞：拿不到帖子列表');
-    return false;
+/**
+ * 4. 点赞：闭环补点（这是"5 次只记 3 次"的修复点）
+ *
+ * 老逻辑的两个坑（2026-12-12 实测确认）：
+ *   ① 直接点列表前 N 条，不看 ifLike —— 已赞过的帖子再点，接口照样返回 code 1000，
+ *      但服务端进度不会重复累加，白点还多一次风控暴露；
+ *   ② 服务端点赞进度是异步落库的（实测点赞后 ~30s 才 +1），点完立刻读面板只会读到旧值。
+ *
+ * 新逻辑：读面板算差额 → 只点 ifLike=false 的帖子 → 串行 1~2.2s 间隔 → 等落库后复核，
+ * 不足再补一轮（最多 3 轮）。已完成时 0 点赞请求。
+ */
+async function taskLike(target = LIKE) {
+  const progress = async () => {
+    const r = await api('GET', '/task/sgxh-task/taskList', undefined, { channel: 'read' });
+    if (Array.isArray(r.json?.data)) PANEL = r.json.data;
+    return Number(findTask(PANEL, 3030)?.currentProgressValue || 0);
+  };
+
+  let cur = Number(findTask(await panel(), 3030)?.currentProgressValue || 0);
+  if (cur >= target) {
+    info(`点赞：已 ${cur}/${target}，无需补点`);
+    return true;
   }
-  const todo = posts.slice(0, count);
-  const res = await pool(todo, Math.min(CONC, 2), async (p) => {
-    const r = await api('POST', '/postings/sgxh/post/upvote', { postId: p.id, isUpvote: 1 });
-    const okk = r.json?.code === 1000;
-    info(`点赞 #${p.id} ${String(p.title || '').slice(0, 12)} ${okk ? '✓' : `失败 ${r.json?.message || ''}`}`);
-    return okk;
-  });
-  const done = res.filter(Boolean).length;
-  if (done) ACTED = true;
-  ok(`点赞：${done}/${count}`);
-  return done > 0;
+  info(`点赞：${cur}/${target}，需补 ${target - cur} 次（跳过 ifLike=true 的帖子）`);
+
+  const tried = new Set();
+  for (let round = 0; round < 3 && cur < target; round++) {
+    const want = target - cur + (round ? 1 : 0); // 第二轮起多垫 1 个，抵消零星丢计
+    let posts = await postList(round > 0); // 重跑轮次时强制重新拉列表，拿到最新 ifLike
+    let fresh = posts.filter((p) => p.ifLike !== true && !tried.has(p.id));
+    if (fresh.length < want) {
+      const more = await postPage(2);
+      posts = posts.concat(more);
+      fresh = posts.filter((p) => p.ifLike !== true && !tried.has(p.id));
+    }
+    const todo = fresh.slice(0, want);
+    if (!todo.length) {
+      no('点赞：列表里没有未赞过的帖子可点了（可能今日确实点满了）');
+      break;
+    }
+    for (const p of todo) {
+      tried.add(p.id);
+      const r = await api('POST', '/postings/sgxh/post/upvote', { postId: p.id, isUpvote: 1 });
+      const okk = r.json?.code === 1000;
+      info(`点赞 #${p.id} ${String(p.title || '').slice(0, 12)} ${okk ? '✓' : `失败 ${r.json?.message || ''}`}`);
+      if (okk) ACTED = true;
+      await sleep(1000 + rand(0, 1200)); // 串行 + 1~2.2s，真人手速，不用并发
+    }
+    // 等异步统计落库：每 2s 复核一次（读通道很快，一达标立刻走，不空等固定时长）
+    const budget = [10000, 18000, 28000][round];
+    const t0 = Date.now();
+    while (Date.now() - t0 < budget) {
+      await sleep(2000);
+      cur = await progress();
+      if (cur >= target) break;
+    }
+    info(`点赞：复核 ${cur}/${target}`);
+  }
+
+  if (cur >= target) {
+    ok(`点赞：${cur}/${target} 达标`);
+    return true;
+  }
+  no(`点赞：只到 ${cur}/${target}（服务端统计延迟或未赞帖子不足，下次运行会自动补差额）`);
+  return false;
 }
 
 /** 5. 浏览：打开详情（真实阅读）+ 上报 operateType 1 */
@@ -748,8 +807,8 @@ async function taskBubble() {
   const val = Number(home?.dailyBubbleValue || 0);
   if (!val) {
     info('冒泡：今日暂无可领取冒泡值（dailyBubbleValue=0，该值由摸鱼/互动产生）');
-    // 20 点后仍然为 0，说明今天不会再有，记下来避免重复查询
-    if (bjNow().getUTCHours() >= 20) {
+    // 20 点后仍为 0，或今天摸鱼次数已用完（当天互动已结束），记下来避免重复查询
+    if (bjNow().getUTCHours() >= 20 || STATE.moyuDone) {
       STATE.bubbleChecked = true;
       saveState();
     }
@@ -778,6 +837,14 @@ async function taskBubble() {
   if (payload.exp && payload.exp * 1000 < Date.now()) {
     no('token 已过期，请重新打开小程序并运行 token-sync.js 更新 SG_XH_TOKEN');
     process.exit(1);
+  }
+
+  // ⓪ 零请求秒退：当天每日任务已确认全部做完，连面板都不查（本地事实，跨天自动失效）
+  if (STATE.done && !FORCE) {
+    info('今日任务已全部完成（本地状态），0 请求直接退出');
+    log(`请求 0 次  用时 ${Date.now() - STATS.t0}ms`);
+    ok('全部任务完成');
+    process.exit(0);
   }
 
   const result = {};
@@ -851,7 +918,20 @@ async function taskBubble() {
     info('收尾：本轮无需补领，跳过面板刷新');
   }
 
-  // ⑧ 面板汇总
+  // ⑧ 记忆"今天全做完了"：写进本地状态 -> 下次运行 0 请求秒退
+  //    判定只认两件事：面板里所有【每日】任务都是已完成/已领取，且本轮每日步骤没有失败
+  if (!FORCE) {
+    const dailyKeys = ['签到', '领奖', '点赞', '浏览', '分享', '发帖'];
+    const failed = dailyKeys.filter((k) => result[k] === false);
+    const daily = list.filter((t) => t.taskType === 1 && !PASSIVE_TASKS.has(t.taskId));
+    if (!failed.length && daily.length && daily.every((t) => t.progressStatus === 1 || t.progressStatus === 2)) {
+      STATE.done = true;
+      saveState();
+      info('每日任务已全部完成，已记入本地状态（下次运行 0 请求）');
+    }
+  }
+
+  // ⑨ 面板汇总
   const st = { '-1': '未开始', '0': '进行中', '1': '可领取', '2': '已完成' };
   const show = (type, title) => {
     const arr = list.filter((t) => t.taskType === type);
